@@ -1,10 +1,17 @@
 terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.40, < 6.0"
+    }
+  }
+
   backend "s3" {
-    bucket = "demolts-terraform"
-    key    = "digit-bootcamp-setup/terraform.tfstate"
+    bucket = "bucker-update-cluster-s3-137"
+    key    = "cluster137/terraform.tfstate"
     region = "ap-south-1"
     # The below line is optional depending on whether you are using DynamoDB for state locking and consistency
-    dynamodb_table = "demolts-terraform"
+    dynamodb_table = "bucker-update-cluster-s3-137"
     # The below line is optional if your S3 bucket is encrypted
     encrypt = true
   }
@@ -17,16 +24,16 @@ module "network" {
   availability_zones = "${var.network_availability_zones}"
 }
 
-# PostGres DB
 module "db" {
+  count                         = var.create_rds ? 1 : 0
   source                        = "../modules/db/aws"
   subnet_ids                    = "${module.network.private_subnets}"
   vpc_security_group_ids        = ["${module.network.rds_db_sg_id}"]
   availability_zone             = "${element(var.availability_zones, 0)}"
   instance_class                = "db.t3.medium"  ## postgres db instance type
-  engine_version                = "15.10"   ## postgres version
-  storage_type                  = "gp3"
-  storage_gb                    = "20"     ## postgres disk size
+  engine_version                = "15.0"   ## postgres version
+  storage_type                  = "gp2"
+  storage_gb                    = "10"     ## postgres disk size
   backup_retention_days         = "7"
   administrator_login           = "${var.db_username}"
   administrator_login_password  = "${var.db_password}"
@@ -43,10 +50,8 @@ data "aws_eks_cluster_auth" "cluster" {
   name = "${module.eks.cluster_id}"
 }
 
-data "aws_caller_identity" "current" {}
-
-data "tls_certificate" "thumb" {
-  url = "${data.aws_eks_cluster.cluster.identity.0.oidc.0.issuer}"
+data "aws_ssm_parameter" "eks_node_ami" {
+  name = "/aws/service/eks/optimized-ami/${var.kubernetes_version}/amazon-linux-2023/x86_64/standard/recommended/image_id"
 }
 
 provider "kubernetes" {
@@ -56,118 +61,81 @@ provider "kubernetes" {
 }
 
 module "eks" {
-  source          = "terraform-aws-modules/eks/aws"
-  version         = "17.24.0"
+  source          = "./modules/eks-v18"
   cluster_name    = "${var.cluster_name}"
   vpc_id          = "${module.network.vpc_id}"
   cluster_version = "${var.kubernetes_version}"
-  subnets         = "${concat(module.network.private_subnets, module.network.public_subnets)}"
+  subnet_ids      = concat(module.network.private_subnets, module.network.public_subnets)
+  cluster_endpoint_public_access_cidrs = var.cluster_endpoint_public_access_cidrs
+  create_aws_auth_configmap = true
+  cluster_service_ipv4_cidr = "10.100.0.0/16"
 
 ##By default worker groups is Configured with SPOT, As per your requirement you can below values.
 
-  worker_groups = [
-    {
-      name                          = "spot"
-      ami_id                        = "ami-0a82b544ef71a207d"   
-      subnets                       = "${concat(slice(module.network.private_subnets, 0, length(var.availability_zones)))}"
-      instance_type                 = "${var.instance_type}"
-      override_instance_types       = "${var.override_instance_types}"
-      kubelet_extra_args            = "--node-labels=node.kubernetes.io/lifecycle=spot"
-      asg_max_size                  = "${var.number_of_worker_nodes}"
-      asg_desired_capacity          = "${var.number_of_worker_nodes}"
-      spot_allocation_strategy      = "capacity-optimized"
-      spot_instance_pools           = null
+  self_managed_node_groups = {
+    spot = {
+      name           = "spot"
+      subnet_ids     = concat(slice(module.network.private_subnets, 0, length(var.availability_zones)))
+      ami_id         = data.aws_ssm_parameter.eks_node_ami.value
+      instance_type  = var.instance_type
+      min_size       = tonumber(var.number_of_worker_nodes)
+      max_size       = tonumber(var.number_of_worker_nodes)
+      desired_size   = tonumber(var.number_of_worker_nodes)
+      use_mixed_instances_policy = true
+      mixed_instances_policy = {
+        instances_distribution = {
+          on_demand_base_capacity                  = 0
+          on_demand_percentage_above_base_capacity = 0
+          spot_allocation_strategy                 = "capacity-optimized"
+        }
+        override = [
+          for instance_type in var.override_instance_types : {
+            instance_type = instance_type
+            weighted_capacity = "1"
+          }
+        ]
+      }
+      user_data_template_path = "${path.module}/al2023_node_user_data.tpl"
+      iam_role_additional_policies = ["arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"]
     }
-  ]
+  }
   tags = "${
     tomap({
       "kubernetes.io/cluster/${var.cluster_name}" = "owned",
       "KubernetesCluster" = "${var.cluster_name}"
     })
   }"
-}
-
-resource "aws_iam_role" "eks_iam" {
-  name = "${var.cluster_name}-eks"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17",
-    Statement = [
-      {
-        Sid = "EKSWorkerAssumeRole"
-        Effect = "Allow",
-        Principal = {
-          Federated = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:oidc-provider/${replace(data.aws_eks_cluster.cluster.identity[0].oidc[0].issuer, "https://", "")}"
-        },
-        Action = "sts:AssumeRoleWithWebIdentity",
-        Condition = {
-          StringEquals = {
-            "${replace(data.aws_eks_cluster.cluster.identity[0].oidc[0].issuer, "https://", "")}:sub" = "system:serviceaccount:kube-system:ebs-csi-controller-sa"
-          }
-        }
-      }
-    ]
-  })
-}
-resource "kubernetes_service_account" "ebs_csi_controller_sa" {
-  metadata {
-    name      = "ebs-csi-controller-sa"
-    namespace = "kube-system"
-  }
-}
-
-resource "kubernetes_annotations" "example" {
-  api_version = "v1"
-  kind        = "ServiceAccount"
-  metadata {
-    name = "ebs-csi-controller-sa"
-    namespace = "kube-system"
-  }
-  annotations = {
-    "eks.amazonaws.com/role-arn" = "${aws_iam_role.eks_iam.arn}"
-  }
-}
-
-resource "aws_iam_role_policy_attachment" "cluster_AmazonEBSCSIDriverPolicy" {
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
-  role       = "${aws_iam_role.eks_iam.name}"
-}
-
-resource "aws_iam_role_policy_attachment" "cluster_AmazonEC2FullAccess" {
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2FullAccess"
-  role       = "${aws_iam_role.eks_iam.name}"
-}
-
-resource "aws_iam_openid_connect_provider" "eks_oidc_provider" {
-  client_id_list = ["sts.amazonaws.com"]
-  thumbprint_list = ["${data.tls_certificate.thumb.certificates.0.sha1_fingerprint}"] # This should be empty or provide certificate thumbprints if needed
-  url            = "${data.aws_eks_cluster.cluster.identity[0].oidc[0].issuer}" # Replace with the OIDC URL from your EKS cluster details
+ 
 }
 
 resource "aws_security_group_rule" "rds_db_ingress_workers" {
+  count                    = var.create_rds ? 1 : 0
   description              = "Allow worker nodes to communicate with RDS database" 
   from_port                = 5432
   to_port                  = 5432
   protocol                 = "tcp"
   security_group_id        = "${module.network.rds_db_sg_id}"
-  source_security_group_id = "${module.eks.worker_security_group_id}"
+  source_security_group_id = "${module.eks.node_security_group_id}"
   type                     = "ingress"
 }
 
 resource "aws_eks_addon" "kube_proxy" {
   cluster_name      = data.aws_eks_cluster.cluster.name
   addon_name        = "kube-proxy"
-#  resolve_conflicts = "OVERWRITE"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
 }
 resource "aws_eks_addon" "core_dns" {
   cluster_name      = data.aws_eks_cluster.cluster.name
   addon_name        = "coredns"
-#  resolve_conflicts = "OVERWRITE"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
 }
 resource "aws_eks_addon" "aws_ebs_csi_driver" {
   cluster_name      = data.aws_eks_cluster.cluster.name
-  addon_name        = "aws-ebs-csi-driver"  
-#  resolve_conflicts = "OVERWRITE"
+  addon_name        = "aws-ebs-csi-driver"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
 }
 
 module "es-master" {
@@ -193,6 +161,7 @@ module "es-data-v1" {
   
 }
 
+/* Zookeeper storage is disabled because Kafka is configured to use KRaft.
 module "zookeeper" {
 
   source = "../modules/storage/aws"
@@ -204,6 +173,7 @@ module "zookeeper" {
   disk_size_gb = "2"
   
 }
+*/
 
 module "kafka" {
 
@@ -216,3 +186,5 @@ module "kafka" {
   disk_size_gb = "50"
   
 }
+
+

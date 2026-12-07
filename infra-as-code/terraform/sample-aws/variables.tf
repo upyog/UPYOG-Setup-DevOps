@@ -5,7 +5,7 @@
 
 variable "cluster_name" {
   description = "Name of the Kubernetes cluster"
-  default = "lts-changes" #REPLACE
+  default = "cluster137"
 }
 
 variable "vpc_cidr_block" {
@@ -26,7 +26,18 @@ variable "availability_zones" {
 
 variable "kubernetes_version" {
   description = "kubernetes version"
-  default = "1.34"
+  default = "1.37"
+}
+
+variable "cluster_endpoint_public_access_cidrs" {
+  description = "Trusted IPv4 CIDRs allowed to access the EKS public API endpoint"
+  type        = list(string)
+}
+
+variable "create_rds" {
+  description = "Whether to create the RDS database and its worker access rule"
+  type        = bool
+  default     = true
 }
 
 variable "instance_type" {
@@ -42,30 +53,38 @@ variable "override_instance_types" {
 
 variable "number_of_worker_nodes" {
   description = "eGov recommended below worker node counts as default"
-  default = "4" #REPLACE IF NEEDED
+  default = "3" #REPLACE IF NEEDED
 }
 
 variable "ssh_key_name" {
   description = "ssh key name, not required if your using spot instance types"
-  default = "lts-chages-ssh-key" #REPLACE
+  default = ""
 }
 
 
 variable "db_name" {
   description = "RDS DB name. Make sure there are no hyphens or other special characters in the DB name. Else, DB creation will fail"
-  default = "ltschanges" #REPLACE
+  default = "demo"
 }
 
 variable "db_username" {
   description = "RDS database user name"
-  default = "ltschanges" #REPLACE
+  default = "demo"
 }
 
-#DO NOT fill in here. This will be asked at runtime
-variable "db_password" {}
+variable "db_password" {
+  description = "RDS database password; required when create_rds is true"
+  type        = string
+  sensitive   = true
+  default     = null
+  validation {
+    condition     = !var.create_rds || try(length(var.db_password) >= 8, false)
+    error_message = "Set db_password to at least 8 characters when create_rds is true."
+  }
+}
 
 variable "public_key" {
-  default = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDbweDUT9NKTgvNRDKQfHVoEae6P7UnNEPTYI4UtZ1KjM1+nAZkWTEC3xMXGI00hluMKGwb80iJKHzSzCsedMeTSiluiKk7ctbzt8z5WvthT7p5wUqiuiOvveKpapy8sJiXzDoThjpfZKqQ6Rz2amLQJlzccF8CFfgNl4bMmCKAXKZQZhlI4aTlNqotOY1JB7j4X8g4mJO7BC92Nbm3+ZUnxi//mBcewzp/JvwbskTOcamd1w9u/E+xr/RyV14r7CCao1b/+Rf5BpXKnRh/exXHXVwmoQl9DrymmVdL+Y/rF40yXkfCcftEuJ/FcewR+VsdARl0LB8cXj+4ciII1sov"
+  default = ""
   description = "ssh key"
 }
 

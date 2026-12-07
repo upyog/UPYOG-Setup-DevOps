@@ -1,3 +1,3 @@
 variable "bucket_name" {
-  default = "demolts-terraform"
+  default = "bucker-update-cluster-s3-137"
 }
